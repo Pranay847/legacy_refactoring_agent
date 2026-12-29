@@ -2,6 +2,7 @@ import csv
 import json
 import argparse
 import time
+from collections import Counter
 from pathlib import Path
 
 try:  # central config loads the repo-root .env on import
@@ -161,11 +162,39 @@ def read_clusters(session) -> dict:
     return clusters
 
 
+def _top_level(member: dict) -> tuple[str, str]:
+    """(module, outermost class or function): "billing.Invoice.total" -> ("billing", "Invoice")"""
+    name = member["function"][len(member["module"]) + 1:]
+    return member["module"], name.split(".")[0]
+
+
+def _keep_classes_whole(raw: dict) -> dict:
+    """
+    Move the methods of each class into the cluster that already has most of
+    them. They share the object's data, so they cannot run as separate services.
+    The same goes for functions nested in another function.
+    """
+    homes: dict[tuple[str, str], Counter] = {}
+    for cid, members in raw.items():
+        for member in members:
+            homes.setdefault(_top_level(member), Counter())[cid] += 1
+
+    whole: dict = {}
+    for members in raw.values():
+        for member in members:
+            home = homes[_top_level(member)].most_common(1)[0][0]
+            whole.setdefault(home, []).append(member)
+    for members in whole.values():
+        members.sort(key=lambda m: (m["module"], m["function"]))
+    return whole
+
+
 def format_clusters(raw: dict) -> dict:
     """
     Rename clusters to friendly names and add summary stats.
     Largest clusters first.
     """
+    raw = _keep_classes_whole(raw)
     sorted_clusters = sorted(raw.items(), key=lambda x: len(x[1]), reverse=True)
 
     output = {}

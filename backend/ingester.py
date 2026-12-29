@@ -11,7 +11,7 @@ from typing import Optional
 @dataclass
 class FunctionNode:
     module: str          # e.g. "app.billing.views"
-    name: str            # e.g. "calculate_invoice"
+    name: str            # e.g. "calculate_invoice", or "Invoice.total" for a method
     qualified: str       # module + "." + name
     lineno: int
     calls: list[str] = field(default_factory=list)
@@ -35,6 +35,7 @@ class CallGraphVisitor(ast.NodeVisitor):
         self.functions: list[FunctionNode] = []
         self.symbols = ModuleSymbols()
         self._scope_stack: list[FunctionNode] = []
+        self._path: list[str] = []  # names of the enclosing classes and functions
         self._own_methods: dict[str, str] = {}  # methods of the class being visited
         self._in_class_body = False
 
@@ -85,10 +86,9 @@ class CallGraphVisitor(ast.NodeVisitor):
                 )
 
     def visit_ClassDef(self, node: ast.ClassDef):
-        scope = self._current_scope()
-        prefix = scope.qualified if scope else self.module_name
+        self._path.append(node.name)
         methods = {
-            item.name: f"{prefix}.{item.name}" for item in node.body
+            item.name: ".".join([self.module_name, *self._path, item.name]) for item in node.body
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
         self.symbols.methods[node.name] = methods
@@ -97,13 +97,11 @@ class CallGraphVisitor(ast.NodeVisitor):
         self._own_methods, self._in_class_body = methods, True
         self.generic_visit(node)
         self._own_methods, self._in_class_body = outer
+        self._path.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
-        scope = self._current_scope()
-        if scope:
-            qualified_name = f"{scope.name}.{node.name}"
-        else:
-            qualified_name = node.name
+        self._path.append(node.name)
+        qualified_name = ".".join(self._path)
 
         fn = FunctionNode(
             module=self.module_name,
@@ -121,6 +119,7 @@ class CallGraphVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self._scope_stack.pop()
         self._in_class_body = in_class_body
+        self._path.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef
 

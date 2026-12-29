@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 from graph_clustering import build_call_graph, cluster_from_edges_csv
-from graph_loader import load_edges
+from graph_loader import format_clusters, load_edges
 from ingester import (
     CallGraphVisitor,
     FunctionNode,
@@ -73,6 +73,21 @@ class TestFunctionDiscovery:
                     pass
         """)
         assert "test_module.outer.inner" in fn_names(v)
+
+    def test_methods_are_named_after_their_class(self):
+        v = parse_source("""
+            class Invoice:
+                class Line:
+                    def price(self): pass
+                def total(self):
+                    def helper(): pass
+
+            def after(): pass
+        """)
+        assert fn_names(v) == [
+            "test_module.Invoice.Line.price", "test_module.Invoice.total",
+            "test_module.Invoice.total.helper", "test_module.after",
+        ]
 
     def test_no_functions_returns_empty(self):
         v = parse_source("x = 1 + 2")
@@ -421,8 +436,24 @@ class TestCallLinking:
                         Invoice.load()
                         self.inherited()
             """,
-        }, "app.build")
-        assert calls == ["app.title", "models.load", "self.inherited"]
+        }, "app.Report.build")
+        assert calls == ["app.Report.title", "models.Invoice.load", "self.inherited"]
+
+    def test_same_method_name_in_two_classes(self, tmp_path):
+        """Each class must keep its own save(), and self must mean the right one."""
+        files = {"app.py": """
+            class Invoice:
+                def save(self): pass
+                def pay(self):
+                    self.save()
+
+            class Order:
+                def save(self): pass
+                def ship(self):
+                    self.save()
+        """}
+        assert calls_in(tmp_path, files, "app.Invoice.pay") == ["app.Invoice.save"]
+        assert calls_in(tmp_path, files, "app.Order.ship") == ["app.Order.save"]
 
     def test_uncertain_calls_are_left_as_written(self, tmp_path):
         calls = calls_in(tmp_path, {"app.py": """
@@ -492,6 +523,45 @@ class TestLinkedGraph:
         modules = {row["callee_function"]: row["callee_module"] for row in Session.rows}
         assert modules["users.profile.get_user"] == "users.profile"
         assert modules["print"] == "external"
+
+
+class TestClassesStayWhole:
+
+    @staticmethod
+    def grouped(raw: dict[int, list[str]]) -> list[list[str]]:
+        """Run format_clusters on functions of a module named "shop"; return the clusters."""
+        members = {
+            cid: [{"function": f"shop.{name}", "module": "shop"} for name in names]
+            for cid, names in raw.items()
+        }
+        clusters = format_clusters(members).values()
+        assert all(c["size"] == len(c["members"]) for c in clusters)
+        return [[m["function"].removeprefix("shop.") for m in c["members"]] for c in clusters]
+
+    def test_methods_join_the_cluster_with_most_of_their_class(self):
+        assert self.grouped({
+            0: ["Invoice.total", "Stock.count", "tax"],
+            1: ["Stock.has", "Stock.reserve"],
+            2: ["Invoice.add"],
+            3: ["Invoice.discount", "Invoice.lines"],
+        }) == [
+            ["Invoice.add", "Invoice.discount", "Invoice.lines", "Invoice.total"],
+            ["Stock.count", "Stock.has", "Stock.reserve"],
+            ["tax"],
+        ]
+
+    def test_nested_function_stays_with_its_outer_function(self):
+        assert self.grouped({0: ["run", "load"], 1: ["run.retry"]}) == [["load", "run", "run.retry"]]
+
+    def test_same_class_name_in_two_modules_is_not_merged(self):
+        clusters = format_clusters({
+            0: [{"function": "a.Store.get", "module": "a"}],
+            1: [{"function": "b.Store.get", "module": "b"}],
+        })
+        assert len(clusters) == 2
+
+    def test_plain_functions_are_not_moved(self):
+        assert self.grouped({0: ["a", "b"], 1: ["c"]}) == [["a", "b"], ["c"]]
 
 
 class TestIntegration:
