@@ -32,9 +32,9 @@ from graph_loader import (
 )
 from generate_services import (
     load_clusters, collect_source_for_cluster, gather_dependency_context,
-    build_prompt, parse_generated_files, save_service,
+    build_prompt, generate_service_files, save_service,
 )
-from llm_provider import call_llm, model_for_cluster_size
+from llm_provider import LLMOutputError, model_for_cluster_size
 from validators import validate_clusters
 
 BASE_DIR      = Path(__file__).resolve().parent.parent
@@ -151,18 +151,20 @@ def _generate_one_cluster(repo_path: str, cluster_name: str, cluster_data: dict,
     model    = model_for_cluster_size(cluster_data["size"])
     context  = gather_dependency_context(cluster_data, repo_path)
     prompt   = build_prompt(cluster_name, service_name, sources, context)
-    response = call_llm(prompt, model=model)
-    files    = parse_generated_files(response)
 
-    if not files:
-        print("    Could not parse response - skipping.")
+    try:
+        files = generate_service_files(prompt, model=model)
+    except LLMOutputError as exc:
+        # Report this cluster and let the rest of the batch continue. Nothing is
+        # saved or checkpointed, so the next run tries it again.
+        print(f"    Unusable model reply - skipping: {exc}")
         return {
             "status": "error",
             "cluster": cluster_name,
             "service_name": service_name,
             "dir": dir_name,
             "files": [],
-            "error": "Could not parse model response.",
+            "error": str(exc),
         }
 
     save_service(dir_name, files, str(SERVICES_DIR))

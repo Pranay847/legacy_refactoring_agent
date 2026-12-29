@@ -5,7 +5,10 @@ neo4j>=5.18.0
 # Louvain for CLUSTERING_BACKEND=networkx (pure Python, no native build).
 # louvain_communities landed in networkx 3.0.
 networkx>=3.0
-anthropic>=0.23.1
+# LangChain chat models behind LLM_PROVIDER (see backend/llm_provider.py).
+langchain-anthropic>=1.9
+langchain-groq>=1.0
+langchain-ollama>=1.0
 deepdiff>=7.0.1
 pydantic>=2.6.4
 requests>=2.31.0

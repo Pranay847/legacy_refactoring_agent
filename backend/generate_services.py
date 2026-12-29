@@ -1,4 +1,3 @@
-import os
 import ast
 import re
 import json
@@ -6,26 +5,13 @@ import argparse
 import textwrap
 import time
 from pathlib import Path
-import anthropic
 
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY") or os.getenv("API_KEY")
-MODEL             = "claude-sonnet-4-5"
-FAST_MODEL        = "claude-haiku-4-5"
-SMALL_CLUSTER_THRESHOLD = 6  # clusters at or below this many functions use FAST_MODEL
-MAX_TOKENS        = 8192   # higher cap: services now carry real models, not stubs
+from pydantic import BaseModel, Field, field_validator
 
-# --- Provider selection -----------------------------------------------------
-# LLM_PROVIDER = "anthropic" (default, paid API) or "ollama" (local, free).
-# When "ollama", the Anthropic model arg is ignored and OLLAMA_MODEL is used.
-LLM_PROVIDER    = (os.getenv("LLM_PROVIDER") or "anthropic").strip().lower()
-OLLAMA_BASE_URL = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL    = os.getenv("OLLAMA_MODEL") or "qwen2.5-coder:7b"
-
-
-def model_for_cluster_size(size: int) -> str:
-    if LLM_PROVIDER == "ollama":
-        return OLLAMA_MODEL
-    return FAST_MODEL if size <= SMALL_CLUSTER_THRESHOLD else MODEL
+from llm_provider import (
+    MODEL, LLMOutputError, TruncatedOutputError,
+    call_llm, call_llm_structured, validate_generation_config,
+)
 
 #Load clusters
 def load_clusters(clusters_path: str) -> dict:
@@ -352,11 +338,6 @@ def build_prompt(cluster_name: str, service_name: str, sources: dict[str, str],
            or placeholder implementations.
         5. Create requirements.txt with fastapi, uvicorn, and any other needed packages.
         6. Create a Dockerfile that runs the service on port 8000.
-        7. Return ONLY file contents separated by headers exactly like this:
-           ### main.py
-           ### logic.py
-           ### requirements.txt
-           ### Dockerfile
     """).strip()
 
     parts = [rules, "FUNCTIONS TO EXPOSE AS ENDPOINTS:\n\n" + functions_block]
@@ -368,53 +349,66 @@ def build_prompt(cluster_name: str, service_name: str, sources: dict[str, str],
         )
     return "\n\n".join(parts).strip()
 
-#Call the LLM — Anthropic API by default, or a local Ollama model when LLM_PROVIDER=ollama
-def call_claude(prompt: str, model: str = MODEL) -> str:
-    if LLM_PROVIDER == "ollama":
-        return _call_ollama(prompt)
+#Call the LLM and collect the generated files
+class GeneratedService(BaseModel):
+    """The complete source files of one standalone FastAPI microservice."""
 
-    if not ANTHROPIC_API_KEY:
-        raise RuntimeError(
-            "ANTHROPIC_API_KEY not set. Add it to your .env file and restart the terminal."
-        )
+    main_py: str = Field(description="Full contents of main.py")
+    logic_py: str = Field(description="Full contents of logic.py")
+    requirements_txt: str = Field(description="Full contents of requirements.txt")
+    dockerfile: str = Field(description="Full contents of the Dockerfile")
 
-    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    @field_validator("*")
+    @classmethod
+    def _clean_file(cls, value: str) -> str:
+        value = value.strip()
+        # Models sometimes wrap a whole file in a Markdown fence.
+        fenced = re.fullmatch(r"```[^\n]*\n(.*?)\n?```", value, re.DOTALL)
+        value = fenced.group(1).strip() if fenced else value
+        if not value:
+            raise ValueError("file is empty")
+        return value
 
-    print(f"  Sending to Claude API ({model})...", end="", flush=True)
-    message = client.messages.create(
-        model=model,
-        max_tokens=MAX_TOKENS,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    print(" done.")
-    return message.content[0].text
+    def files(self) -> dict[str, str]:
+        return {
+            "main.py": self.main_py,
+            "logic.py": self.logic_py,
+            "requirements.txt": self.requirements_txt,
+            "Dockerfile": self.dockerfile,
+        }
 
 
-def _call_ollama(prompt: str) -> str:
-    """Generate with a local Ollama model (free). Uses Ollama's native /api/chat."""
-    import httpx
+TEXT_FORMAT_RULES = textwrap.dedent("""
+    Return ONLY file contents separated by headers exactly like this:
+    ### main.py
+    ### logic.py
+    ### requirements.txt
+    ### Dockerfile
+""").strip()
 
-    print(f"  Sending to Ollama ({OLLAMA_MODEL})...", end="", flush=True)
+
+def generate_service_files(prompt: str, model: str = MODEL) -> dict[str, str]:
+    """
+    Generate one microservice and return {filename: contents}.
+
+    Raises LLMOutputError rather than returning an incomplete service, so a
+    cut-off reply is never saved and checkpointed as if it were finished.
+    """
     try:
-        resp = httpx.post(
-            f"{OLLAMA_BASE_URL}/api/chat",
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": False,
-                # Ollama defaults num_predict to 128, which would truncate the files.
-                "options": {"num_predict": MAX_TOKENS},
-            },
-            timeout=600.0,
-        )
-        resp.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise RuntimeError(
-            f"Ollama request failed: {exc}. Is the Ollama server running and is "
-            f"model '{OLLAMA_MODEL}' pulled?  (ollama pull {OLLAMA_MODEL})"
-        ) from exc
-    print(" done.")
-    return resp.json()["message"]["content"]
+        return call_llm_structured(prompt, GeneratedService, model=model).files()
+    except TruncatedOutputError:
+        raise  # the text format would run into the same limit
+    except LLMOutputError as exc:
+        # Smaller Groq and Ollama models can miss the schema but still manage text.
+        print(f"    Structured output failed, retrying as text: {exc}")
+
+    reply = call_llm(f"{prompt}\n\n{TEXT_FORMAT_RULES}", model=model, require_complete=True)
+    files = parse_generated_files(reply)
+    missing = [name for name in ("main.py", "logic.py", "requirements.txt", "Dockerfile")
+               if not files.get(name)]
+    if missing:
+        raise LLMOutputError(f"Model reply is missing {', '.join(missing)}.")
+    return files
 
 #Parse and save generated files
 def parse_generated_files(response: str) -> dict[str, str]:
@@ -458,7 +452,7 @@ def save_service(service_dir_name: str, files: dict[str, str], output_dir: str):
 #Main pipeline
 def main():
     parser = argparse.ArgumentParser(
-        description="Phase 3: Generate FastAPI microservices using Claude API."
+        description="Phase 3: Generate FastAPI microservices using the configured LLM provider."
     )
     parser.add_argument("--clusters", default="../import/clusters.json")
     parser.add_argument("--repo",     required=True, help="Path to the original repo")
@@ -466,21 +460,10 @@ def main():
     parser.add_argument("--only",     help="Only process this cluster (e.g. cluster_0)")
     args = parser.parse_args()
 
-    # Load .env manually
-    env_path = Path(__file__).parent.parent / ".env"
-    if env_path.exists():
-        for line in env_path.read_text().splitlines():
-            if "=" in line and not line.startswith("#"):
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
-
-    global ANTHROPIC_API_KEY
-    ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY") or os.getenv("API_KEY")
-
-    if not ANTHROPIC_API_KEY:
-        print("ERROR: ANTHROPIC_API_KEY not set in .env file.")
-        print("Add this line to your .env file:")
-        print("  ANTHROPIC_API_KEY=sk-ant-your-key-here")
+    try:
+        validate_generation_config()
+    except RuntimeError as e:
+        print(f"ERROR: {e} Set it in your .env file (see .env.example).")
         return
 
     clusters = load_clusters(args.clusters)
@@ -514,17 +497,9 @@ def main():
         prompt = build_prompt(cluster_name, service_name, sources, context)
 
         try:
-            response = call_claude(prompt)
+            files = generate_service_files(prompt)
         except Exception as e:
-            print(f"  [ERROR] Claude call failed: {e}")
-            continue
-
-        files = parse_generated_files(response)
-        if not files:
-            raw_path = Path(args.output) / f"{cluster_name}_raw.txt"
-            raw_path.parent.mkdir(parents=True, exist_ok=True)
-            raw_path.write_text(response, encoding="utf-8")
-            print(f"  Raw response saved to {raw_path}")
+            print(f"  [ERROR] Generation failed: {e}")
             continue
 
         save_service(f"{cluster_name}_{service_name}", files, args.output)
