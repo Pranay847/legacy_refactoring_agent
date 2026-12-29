@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
+from graph_clustering import build_call_graph, cluster_from_edges_csv
+from graph_loader import load_edges
 from ingester import (
     CallGraphVisitor,
     FunctionNode,
@@ -193,7 +195,7 @@ class TestOutputWriters:
         with open(out) as f:
             reader = csv.reader(f)
             headers = next(reader)
-        assert headers == ["caller_module", "caller_function", "callee_function"]
+        assert headers == ["caller_module", "caller_function", "callee_function", "callee_module"]
 
     def test_edges_csv_row_count(self, sample_functions, tmp_path):
         out = str(tmp_path / "edges.csv")
@@ -233,7 +235,7 @@ class TestOutputWriters:
         write_edges_csv([], out)
         with open(out) as f:
             rows = list(csv.reader(f))
-        assert rows == [["caller_module", "caller_function", "callee_function"]]
+        assert rows == [["caller_module", "caller_function", "callee_function", "callee_module"]]
 
 @pytest.fixture(scope="module")
 def mini_monolith(tmp_path_factory) -> Path:
@@ -344,6 +346,154 @@ def mini_monolith(tmp_path_factory) -> Path:
     return root
 
 
+def calls_in(root: Path, files: dict[str, str], caller: str) -> list[str]:
+    """Write files under root, scan it, and return the calls recorded for caller."""
+    for name, source in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(source))
+    return next(fn.calls for fn in scan_repo(str(root)) if fn.qualified == caller)
+
+
+class TestCallLinking:
+    """Calls must point at the qualified name of the repo function they reach."""
+
+    @pytest.mark.parametrize("statement, call", [
+        ("from orders.cart import checkout", "checkout()"),
+        ("from orders.cart import checkout as pay", "pay()"),
+        ("from orders import cart", "cart.checkout()"),
+        ("import orders.cart", "orders.cart.checkout()"),
+        ("import orders.cart as c", "c.checkout()"),
+        ("from orders.cart import *", "checkout()"),
+        ("from ..orders.cart import checkout", "checkout()"),
+        ("from ..orders import cart", "cart.checkout()"),
+        ("from orders import checkout", "checkout()"),  # re-exported by orders/__init__.py
+    ])
+    @pytest.mark.parametrize("folder", ["", "MyProject/"])  # uploads add the project folder
+    def test_python_imports(self, tmp_path, statement, call, folder):
+        calls = calls_in(tmp_path, {
+            f"{folder}orders/__init__.py": "from .cart import checkout",
+            f"{folder}orders/cart.py": "def checkout(): pass",
+            f"{folder}billing/invoices.py": f"{statement}\ndef run():\n    {call}",
+        }, f"{folder.replace('/', '.')}billing.invoices.run")
+        assert calls == [f"{folder.replace('/', '.')}orders.cart.checkout"]
+
+    def test_import_inside_function(self, tmp_path):
+        calls = calls_in(tmp_path, {
+            "tax.py": "def rate(): pass",
+            "app.py": "def run():\n    from tax import rate\n    rate()",
+        }, "app.run")
+        assert calls == ["tax.rate"]
+
+    def test_circular_reexports_do_not_loop(self, tmp_path):
+        calls = calls_in(tmp_path, {
+            "a.py": "from b import thing\ndef run():\n    thing()",
+            "b.py": "from a import thing",
+        }, "a.run")
+        assert calls == ["thing"]
+
+    def test_same_module_and_nested_functions(self, tmp_path):
+        calls = calls_in(tmp_path, {"app.py": """
+            def helper(): pass
+
+            def outer():
+                def inner(): pass
+                inner()
+                helper()
+        """}, "app.outer")
+        assert calls == ["app.outer.inner", "app.helper"]
+
+    def test_methods(self, tmp_path):
+        calls = calls_in(tmp_path, {
+            "models.py": """
+                class Invoice:
+                    def total(self): pass
+                    @classmethod
+                    def load(cls): pass
+            """,
+            "app.py": """
+                from models import Invoice
+
+                class Report:
+                    def title(self): pass
+                    def build(self):
+                        self.title()
+                        Invoice.load()
+                        self.inherited()
+            """,
+        }, "app.build")
+        assert calls == ["app.title", "models.load", "self.inherited"]
+
+    def test_uncertain_calls_are_left_as_written(self, tmp_path):
+        calls = calls_in(tmp_path, {"app.py": """
+            import json
+
+            class Store:
+                def open(self): pass
+
+            def strip(): pass
+
+            def run(order):
+                open("file")          # the builtin, not Store.open
+                order.open()          # unknown object
+                str(order).strip()    # a string method, not app.strip
+                json.dumps(order)
+        """}, "app.run")
+        assert calls == ["open", "order.open", ".strip", "str", "json.dumps"]
+
+    def test_other_languages(self, tmp_path):
+        calls = calls_in(tmp_path, {
+            "cart.js": "function total() {\n}\nfunction save() {\n}\n",
+            "user.js": "function save() {\n}\n",
+            "app.js": "function local() {\n}\nfunction run() {\n  local();\n  total();\n  save();\n}\n",
+        }, "app.run")
+        # Two files define save(), so there is no telling which one is meant.
+        assert calls == ["app.local", "cart.total", "save"]
+
+
+class TestLinkedGraph:
+
+    @pytest.fixture
+    def edges_csv(self, mini_monolith, tmp_path):
+        out = str(tmp_path / "edges.csv")
+        write_edges_csv(scan_repo(str(mini_monolith)), out)
+        return out
+
+    def test_function_that_calls_nothing_keeps_its_module(self, edges_csv):
+        """format_email_body makes no calls, so it only ever appears as a callee."""
+        graph, modules = build_call_graph(edges_csv)
+        assert modules["billing.invoices.format_email_body"] == "billing.invoices"
+        assert modules["print"] == "external"
+        assert graph.has_edge("billing.invoices.send_invoice_email",
+                              "billing.invoices.format_email_body")
+
+    def test_every_connected_function_is_clustered(self, mini_monolith, edges_csv):
+        clusters = cluster_from_edges_csv(edges_csv)
+        clustered = {m["function"] for members in clusters.values() for m in members}
+        assert clustered == {fn.qualified for fn in scan_repo(str(mini_monolith))}
+
+    def test_cart_functions_share_a_cluster(self, edges_csv):
+        clusters = cluster_from_edges_csv(edges_csv).values()
+        cart = {"orders.cart.checkout", "orders.cart.clear_cart", "orders.cart.get_cart_total"}
+        assert any(cart <= {m["function"] for m in members} for members in clusters)
+
+    def test_reads_scan_without_callee_module(self, tmp_path):
+        old = tmp_path / "edges.csv"
+        old.write_text("caller_module,caller_function,callee_function\napp,app.run,print\n")
+        assert build_call_graph(old)[1] == {"app.run": "app", "print": "external"}
+
+    def test_neo4j_rows_carry_the_callee_module(self, edges_csv):
+        class Session:
+            rows = []
+            def run(self, query, rows=()):
+                self.rows.extend(rows)
+
+        load_edges(Session(), edges_csv)
+        modules = {row["callee_function"]: row["callee_module"] for row in Session.rows}
+        assert modules["users.profile.get_user"] == "users.profile"
+        assert modules["print"] == "external"
+
+
 class TestIntegration:
 
     def test_scan_finds_all_files(self, mini_monolith):
@@ -363,15 +513,15 @@ class TestIntegration:
         """calculate_invoice must call get_user and get_cart_total."""
         functions = scan_repo(str(mini_monolith))
         calc = next(f for f in functions if f.name == "calculate_invoice")
-        assert "get_user" in calc.calls
-        assert "get_cart_total" in calc.calls
+        assert "users.profile.get_user" in calc.calls
+        assert "orders.cart.get_cart_total" in calc.calls
 
     def test_cross_module_calls_captured(self, mini_monolith):
         """run_demo calls functions defined in other modules."""
         functions = scan_repo(str(mini_monolith))
         demo = next(f for f in functions if f.name == "run_demo")
-        assert "create_user" in demo.calls
-        assert "calculate_invoice" in demo.calls
+        assert "users.profile.create_user" in demo.calls
+        assert "billing.invoices.calculate_invoice" in demo.calls
 
     def test_edges_csv_written_correctly(self, mini_monolith, tmp_path):
         functions = scan_repo(str(mini_monolith))

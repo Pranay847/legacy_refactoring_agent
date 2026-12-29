@@ -74,8 +74,8 @@ def load_edges(session, csv_path: str):
             """
             UNWIND $rows AS row
             MERGE (caller:Function {name: row.caller_function, module: row.caller_module})
-            MERGE (callee:Function {name: row.callee_function})
-            ON CREATE SET callee.module = 'external'
+            MERGE (callee:Function {name: row.callee_function,
+                                    module: coalesce(row.callee_module, 'external')})
             MERGE (caller)-[:CALLS]->(callee)
             """,
             rows=batch,

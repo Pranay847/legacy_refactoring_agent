@@ -16,16 +16,27 @@ class FunctionNode:
     lineno: int
     calls: list[str] = field(default_factory=list)
 
+@dataclass
+class ModuleSymbols:
+    """The names a Python module defines or imports, used to link calls to them."""
+    functions: set[str] = field(default_factory=set)                  # "outer", "outer.inner"
+    methods: dict[str, dict[str, str]] = field(default_factory=dict)  # class -> {method: qualified}
+    imports: dict[str, list[str]] = field(default_factory=dict)       # local name -> dotted targets
+
 class CallGraphVisitor(ast.NodeVisitor):
     """
     Walks a module's AST and records every function definition
     together with the functions it calls.
     """
 
-    def __init__(self, module_name: str):
+    def __init__(self, module_name: str, is_package: bool = False):
         self.module_name = module_name
+        self.is_package = is_package
         self.functions: list[FunctionNode] = []
+        self.symbols = ModuleSymbols()
         self._scope_stack: list[FunctionNode] = []
+        self._own_methods: dict[str, str] = {}  # methods of the class being visited
+        self._in_class_body = False
 
     def _current_scope(self) -> Optional[FunctionNode]:
         return self._scope_stack[-1] if self._scope_stack else None
@@ -37,6 +48,7 @@ class CallGraphVisitor(ast.NodeVisitor):
         - bare calls:        foo()          -> "foo"
         - attribute calls:   obj.bar()      -> "obj.bar"
         - chained:           a.b.c()        -> "a.b.c"
+        - on an expression:  foo().bar()    -> ".bar"
         """
         func = node.func
         if isinstance(func, ast.Name):
@@ -47,10 +59,44 @@ class CallGraphVisitor(ast.NodeVisitor):
             while isinstance(cur, ast.Attribute):
                 parts.append(cur.attr)
                 cur = cur.value
-            if isinstance(cur, ast.Name):
-                parts.append(cur.id)
+            parts.append(cur.id if isinstance(cur, ast.Name) else "")
             return ".".join(reversed(parts))
         return None
+
+    def visit_Import(self, node: ast.Import):
+        for alias in node.names:
+            # "import a.b" binds "a"; "import a.b as x" binds "x" to a.b
+            local = alias.asname or alias.name.split(".")[0]
+            target = alias.name if alias.asname else local
+            self.symbols.imports.setdefault(local, []).append(target)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        source = [node.module] if node.module else []
+        if node.level:  # relative: one dot is this package, each extra dot its parent
+            package = self.module_name.split(".")
+            drop = node.level - 1 if self.is_package else node.level
+            source = package[:len(package) - drop] + source
+        for alias in node.names:
+            if alias.name == "*":
+                self.symbols.imports.setdefault("*", []).append(".".join(source))
+            else:
+                self.symbols.imports.setdefault(alias.asname or alias.name, []).append(
+                    ".".join(source + [alias.name])
+                )
+
+    def visit_ClassDef(self, node: ast.ClassDef):
+        scope = self._current_scope()
+        prefix = scope.qualified if scope else self.module_name
+        methods = {
+            item.name: f"{prefix}.{item.name}" for item in node.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        self.symbols.methods[node.name] = methods
+
+        outer = self._own_methods, self._in_class_body
+        self._own_methods, self._in_class_body = methods, True
+        self.generic_visit(node)
+        self._own_methods, self._in_class_body = outer
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         scope = self._current_scope()
@@ -66,9 +112,15 @@ class CallGraphVisitor(ast.NodeVisitor):
             lineno=node.lineno,
         )
         self.functions.append(fn)
+        # A bare save() never means a method, so methods are tracked separately.
+        in_class_body, self._in_class_body = self._in_class_body, False
+        if not in_class_body:
+            self.symbols.functions.add(qualified_name)
+
         self._scope_stack.append(fn)
         self.generic_visit(node)
         self._scope_stack.pop()
+        self._in_class_body = in_class_body
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -76,6 +128,8 @@ class CallGraphVisitor(ast.NodeVisitor):
         scope = self._current_scope()
         if scope:
             callee = self._resolve_call(node)
+            if callee and callee.startswith(("self.", "cls.")):
+                callee = self._own_methods.get(callee.partition(".")[2], callee)
             if callee:
                 scope.calls.append(callee)
         self.generic_visit(node)
@@ -88,18 +142,111 @@ def module_name_from_path(repo_root: Path, file_path: Path) -> str:
         parts = parts[:-1]
     return ".".join(parts) if parts else file_path.stem
 
-def scan_file(repo_root: Path, file_path: Path) -> list[FunctionNode]:
-    module = module_name_from_path(repo_root, file_path)
+def parse_python_file(repo_root: Path, file_path: Path) -> CallGraphVisitor:
+    """Return a visitor holding the file's functions and symbols (empty on a syntax error)."""
+    visitor = CallGraphVisitor(
+        module_name_from_path(repo_root, file_path),
+        is_package=file_path.stem == "__init__",
+    )
     try:
         source = file_path.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(source, filename=str(file_path))
+        visitor.visit(ast.parse(source, filename=str(file_path)))
     except SyntaxError as e:
         print(f"  [WARN] Syntax error in {file_path}: {e}")
-        return []
+    return visitor
 
-    visitor = CallGraphVisitor(module)
-    visitor.visit(tree)
-    return visitor.functions
+
+def scan_file(repo_root: Path, file_path: Path) -> list[FunctionNode]:
+    return parse_python_file(repo_root, file_path).functions
+
+
+# ---------------------------------------------------------------------------
+# Linking calls to the functions they reach
+# ---------------------------------------------------------------------------
+# A scan records calls as written ("subtotal", "cart.checkout"), while functions
+# are identified by qualified name ("billing.subtotal"). Unless the two are
+# matched up, no function in the repo is ever connected to another one.
+# Calls that cannot be matched with confidence keep their written name.
+
+def link_python_calls(functions: list[FunctionNode], symbols: dict[str, ModuleSymbols]) -> None:
+    for fn in functions:
+        fn.calls = [_find_callee(fn, callee, symbols) or callee for callee in fn.calls]
+
+
+def _find_callee(fn: FunctionNode, callee: str, symbols: dict[str, ModuleSymbols]) -> Optional[str]:
+    """Find the function a call reaches from inside fn, following Python's name lookup."""
+    module = symbols[fn.module]
+
+    # Nested functions first, then the module's own functions.
+    scopes = fn.name.split(".")
+    for depth in range(len(scopes), -1, -1):
+        name = ".".join(scopes[:depth] + [callee])
+        if name in module.functions:
+            return f"{fn.module}.{name}"
+
+    head, _, rest = callee.partition(".")
+    if rest in module.methods.get(head, {}):  # Invoice.create()
+        return module.methods[head][rest]
+
+    targets = [f"{target}.{rest}" if rest else target for target in module.imports.get(head, [])]
+    targets += [f"{source}.{callee}" for source in module.imports.get("*", [])]
+    for target in targets:
+        found = _find_import(target, fn.module, symbols)
+        if found:
+            return found
+    return None
+
+
+def _find_import(target: str, module: str, symbols: dict[str, ModuleSymbols],
+                 seen: frozenset = frozenset()) -> Optional[str]:
+    """
+    Find the function an import target such as "orders.cart.checkout" names.
+
+    Absolute imports start from a folder on Python's path, which a scan cannot
+    see (uploads also arrive inside an extra project folder). So try each folder
+    above the importing module as that starting point, nearest first.
+    """
+    folders = module.split(".")[:-1]
+    for depth in range(len(folders), -1, -1):
+        candidate = ".".join(folders[:depth] + [target])
+        owner, _, name = candidate.rpartition(".")
+
+        if owner in symbols:
+            if name in symbols[owner].functions:
+                return candidate
+            # The owner may itself import it, as a package's __init__.py often does.
+            if candidate not in seen:
+                imports = symbols[owner].imports
+                for source in imports.get(name, []) + [f"{s}.{name}" for s in imports.get("*", [])]:
+                    found = _find_import(source, owner, symbols, seen | {candidate})
+                    if found:
+                        return found
+
+        owner_module, _, class_name = owner.rpartition(".")
+        if owner_module in symbols:
+            method = symbols[owner_module].methods.get(class_name, {}).get(name)
+            if method:
+                return method
+    return None
+
+
+def link_generic_calls(functions: list[FunctionNode]) -> None:
+    """
+    Link calls in languages scanned by regex, where imports are not known: to the
+    function of that name in the same file, or else to the only one in the repo.
+    """
+    by_name: dict[str, set[str]] = {}
+    for fn in functions:
+        by_name.setdefault(fn.name, set()).add(fn.qualified)
+
+    for fn in functions:
+        for i, callee in enumerate(fn.calls):
+            matches = by_name.get(callee, set())
+            same_file = f"{fn.module}.{callee}"
+            if same_file in matches:
+                fn.calls[i] = same_file
+            elif len(matches) == 1:
+                fn.calls[i] = next(iter(matches))
 
 
 # ---------------------------------------------------------------------------
@@ -334,29 +481,40 @@ def scan_repo(repo_root: str) -> list[FunctionNode]:
     breakdown = ", ".join(f"{count} {lang}" for lang, count in sorted(lang_counts.items()))
     print(f"Found {total} source files under {root} ({breakdown})\n")
 
+    python_functions: list[FunctionNode] = []
+    generic_functions: list[FunctionNode] = []
+    symbols: dict[str, ModuleSymbols] = {}
     for file_path, ext in source_files:
         if ext == ".py":
-            fns = scan_file(root, file_path)
+            visitor = parse_python_file(root, file_path)
+            symbols[visitor.module_name] = visitor.symbols
+            fns = visitor.functions
+            python_functions.extend(fns)
         else:
             lang = EXTENSION_TO_LANG[ext]
             fns = scan_file_generic(root, file_path, lang)
+            generic_functions.extend(fns)
         all_functions.extend(fns)
 
+    link_python_calls(python_functions, symbols)
+    link_generic_calls(generic_functions)
     return all_functions
 
 def write_edges_csv(functions: list[FunctionNode], output_path: str):
     """
     edges.csv schema:
-        caller_module, caller_function, callee_function
-    One row per (caller -> callee) edge.
+        caller_module, caller_function, callee_function, callee_module
+    One row per (caller -> callee) edge. callee_module is "external" for
+    functions that are not defined in the scanned repo.
     """
+    modules = {fn.qualified: fn.module for fn in functions}
     rows_written = 0
     with open(output_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["caller_module", "caller_function", "callee_function"])
+        writer.writerow(["caller_module", "caller_function", "callee_function", "callee_module"])
         for fn in functions:
             for callee in fn.calls:
-                writer.writerow([fn.module, fn.qualified, callee])
+                writer.writerow([fn.module, fn.qualified, callee, modules.get(callee, "external")])
                 rows_written += 1
     print(f"edges.csv  -> {rows_written} edges written to {output_path}")
 

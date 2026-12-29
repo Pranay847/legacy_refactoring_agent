@@ -17,11 +17,6 @@ Fidelity notes vs. the GDS implementation:
   * Louvain is stochastic and implementations differ, so the partition will not
     match GDS exactly — expect a similar community count over the same nodes.
     ``seed`` makes runs here reproducible.
-  * ``load_edges`` MERGEs callers on ``{name, module}`` but callees on
-    ``{name}`` alone, so a function that is both can become TWO Neo4j nodes —
-    one real, one ``module='external'``. Here each name is a single node and
-    the caller's module wins, which is the intent of the
-    ``WHERE f.module <> 'external'`` filter.
 """
 from __future__ import annotations
 
@@ -34,9 +29,9 @@ EXTERNAL_MODULE = "external"
 def build_call_graph(edges_csv_path: str | Path):
     """Build an undirected call graph plus a node -> module map.
 
-    Mirrors ``load_edges``: ``caller_function`` holds the caller's qualified
-    name and carries ``caller_module``; ``callee_function`` is the raw call
-    target and is ``external`` unless it is also defined in the scanned repo.
+    Mirrors ``load_edges``: functions defined in the scanned repo appear under
+    their qualified name with their module, whether they call or are called.
+    Anything else is a raw call target with the module ``external``.
 
     Returns ``(networkx.Graph, dict[str, str])``.
     """
@@ -52,17 +47,13 @@ def build_call_graph(edges_csv_path: str | Path):
         rows = list(csv.DictReader(f))
 
     modules: dict[str, str] = {}
-
-    # Callers are authoritative for module ownership, so resolve them first.
-    # A name seen only as a callee stays external.
-    for row in rows:
-        modules[row["caller_function"]] = row["caller_module"]
-
     graph = nx.Graph()
     for row in rows:
         caller = row["caller_function"]
         callee = row["callee_function"]
-        modules.setdefault(callee, EXTERNAL_MODULE)
+        modules[caller] = row["caller_module"]
+        # Scans saved before callee_module existed do not have the column.
+        modules.setdefault(callee, row.get("callee_module") or EXTERNAL_MODULE)
         graph.add_edge(caller, callee)
 
     return graph, modules
