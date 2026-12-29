@@ -14,10 +14,13 @@ except ImportError:  # package imports
     from backend.config import settings
 
 
-MODEL = "claude-sonnet-4-5"
+MODEL = "claude-sonnet-5-6"
 FAST_MODEL = "claude-haiku-4-5"
 SMALL_CLUSTER_THRESHOLD = 6
 MAX_TOKENS = 8192
+# Claude Sonnet always thinks before it answers, and thinking counts toward the
+# output limit. Without extra room, long replies are cut off.
+CLAUDE_THINKING_TOKENS = 8000
 
 _ollama_slots = BoundedSemaphore(settings.ollama_generation_workers)
 _groq_slots = BoundedSemaphore(settings.groq_generation_workers)
@@ -110,7 +113,10 @@ def call_llm_structured(prompt: str, schema: type[SchemaT], model: str = MODEL, 
 def _output_limit(max_tokens: int | None) -> int:
     if settings.llm_provider == "groq":
         return min(max_tokens or settings.groq_max_tokens, settings.groq_max_tokens)
-    return max_tokens or MAX_TOKENS
+    limit = max_tokens or MAX_TOKENS
+    if settings.llm_provider == "anthropic":
+        limit += CLAUDE_THINKING_TOKENS
+    return limit
 
 
 def _chat_model(model: str, limit: int) -> BaseChatModel:

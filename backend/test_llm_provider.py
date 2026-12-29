@@ -136,7 +136,7 @@ def _ollama(content, done_reason):
 class TestCallLLM:
 
     @pytest.mark.parametrize("provider, path, model, limit", [
-        ("anthropic", "/v1/messages", "claude-haiku-4-5", 1024),
+        ("anthropic", "/v1/messages", "claude-haiku-4-5", 1024 + llm_provider.CLAUDE_THINKING_TOKENS),
         ("groq", "/openai/v1/chat/completions", "groq-model", 1024),
         ("ollama", "/api/chat", "ollama-model", 1024),
     ])
