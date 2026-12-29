@@ -48,27 +48,36 @@ def dedup_service_names(clusters: dict) -> dict:
     return updated
 
 #Extract source code via AST (Python) or regex (other languages)
+FUNCTION_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _first_line(node: ast.AST) -> int:
+    """First line of a statement, counting decorators, which ast leaves out."""
+    return min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+
+
+def _statement_source(node: ast.AST, lines: list[str]) -> str:
+    return textwrap.dedent("".join(lines[_first_line(node) - 1:node.end_lineno])).rstrip()
+
+
 def get_function_source_python(source: str, func_name: str) -> str | None:
+    """Source of a function by name: "helper", "outer.inner", or "Invoice.total"."""
     try:
         tree  = ast.parse(source)
     except SyntaxError:
         return None
     lines = source.splitlines(keepends=True)
-    parts = func_name.split(".")
 
     def find_in_body(body, parts):
-        for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name == parts[0]:
-                    if len(parts) == 1:
-                        start = node.lineno - 1
-                        end   = node.end_lineno
-                        return "".join(lines[start:end])
-                    else:
-                        return find_in_body(node.body, parts[1:])
-        return None
+        nodes = [n for n in body if isinstance(n, (*FUNCTION_DEFS, ast.ClassDef)) and n.name == parts[0]]
+        if len(parts) > 1:
+            return next(filter(None, (find_in_body(n.body, parts[1:]) for n in nodes)), None)
+        # One name can have several definitions, like a property and its setter.
+        return "\n\n".join(
+            _statement_source(n, lines) for n in nodes if isinstance(n, FUNCTION_DEFS)
+        ) or None
 
-    return find_in_body(tree.body, parts)
+    return find_in_body(tree.body, func_name.split("."))
 
 
 def get_function_source_generic(source: str, func_name: str) -> str | None:
@@ -205,12 +214,48 @@ def _free_names(node: ast.AST) -> set:
     return names
 
 
+def _drop_unused_methods(source: str, tree: ast.Module, members: set[str]) -> str:
+    """Remove methods the cluster has no use for from the classes it draws on.
+
+    A cluster often needs a few methods of a very large class, which would
+    otherwise use up the whole context. Keeps the member methods, special
+    methods such as __init__, and any method those or the cluster's functions
+    mention by name.
+    """
+    classes = [
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and any(m.startswith(f"{n.name}.") for m in members)
+    ]
+    methods = [(f"{c.name}.{m.name}", m) for c in classes for m in c.body if isinstance(m, FUNCTION_DEFS)]
+    keep = [
+        m for name, m in methods
+        if name in members or re.fullmatch(r"__\w+__", m.name)
+        or any(member.startswith(f"{name}.") for member in members)  # a function nested in it
+    ]
+
+    work = list(keep)
+    work += [n for n in tree.body if isinstance(n, FUNCTION_DEFS) and n.name in members]
+    work += [n for c in classes for n in c.body if not isinstance(n, FUNCTION_DEFS)]
+    while work:
+        used = {getattr(n, "attr", None) or getattr(n, "id", None) for n in ast.walk(work.pop())}
+        found = [m for _, m in methods if m.name in used and m not in keep]
+        keep += found
+        work += found
+
+    lines = source.splitlines(keepends=True)
+    for _, method in reversed(methods):  # bottom up, so line numbers above stay valid
+        if method not in keep:
+            del lines[_first_line(method) - 1:method.end_lineno]
+    return "".join(lines)
+
+
 def _module_closure(member_nodes, tree, source, member_names):
     """Resolve the module-level defs/imports the member functions depend on.
 
-    Returns (import_srcs, def_srcs): original source snippets, transitively
-    closed within this module (a model that uses Base pulls Base; a session
-    built from `engine` pulls `engine`; etc.).
+    Returns (import_srcs, def_srcs, class_srcs): original source snippets,
+    transitively closed within this module (a model that uses Base pulls Base;
+    a session built from `engine` pulls `engine`; etc.). class_srcs repeats the
+    ones that are classes of member methods.
     """
     imports = []   # (bound_names:set, src:str)
     defs = {}      # name -> ast node (class / function / assignment)
@@ -218,7 +263,7 @@ def _module_closure(member_nodes, tree, source, member_names):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             bound = {(a.asname or a.name).split(".")[0] for a in node.names}
             imports.append((bound, ast.get_source_segment(source, node) or ""))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        elif isinstance(node, (*FUNCTION_DEFS, ast.ClassDef)):
             defs[node.name] = node
         elif isinstance(node, ast.Assign):
             for t in node.targets:
@@ -228,8 +273,9 @@ def _module_closure(member_nodes, tree, source, member_names):
             defs[node.target.id] = node
 
     work = set()
-    for fn in member_nodes:
-        work |= _free_names(fn)
+    for node in member_nodes:
+        # A method cannot run without its class, so the class itself is needed.
+        work |= {node.name} if isinstance(node, ast.ClassDef) else _free_names(node)
 
     needed = set()
     included = []          # ast nodes, in discovery order
@@ -247,15 +293,16 @@ def _module_closure(member_nodes, tree, source, member_names):
 
     import_srcs = [src for bound, src in imports if src and (bound & needed)]
 
-    def_srcs, seen_ids = [], set()
+    lines = source.splitlines(keepends=True)
+    def_srcs, class_srcs, seen_ids = [], [], set()
     for node in sorted(included, key=lambda n: getattr(n, "lineno", 0)):
         if id(node) in seen_ids:
             continue
         seen_ids.add(id(node))
-        seg = ast.get_source_segment(source, node)
-        if seg:
-            def_srcs.append(seg)
-    return import_srcs, def_srcs
+        def_srcs.append(_statement_source(node, lines))
+        if node in member_nodes:
+            class_srcs.append(def_srcs[-1])
+    return import_srcs, def_srcs, class_srcs
 
 
 def gather_dependency_context(cluster: dict, repo_root: str) -> str:
@@ -272,7 +319,7 @@ def gather_dependency_context(cluster: dict, repo_root: str) -> str:
         short  = member["function"][len(module) + 1:]
         members_by_module.setdefault(module, []).append(short)
 
-    all_imports, all_defs = [], []
+    all_imports, all_classes, all_defs = [], [], []
     seen = set()
 
     for module, member_names in members_by_module.items():
@@ -281,6 +328,7 @@ def gather_dependency_context(cluster: dict, repo_root: str) -> str:
             continue
         try:
             source = source_file.read_text(encoding="utf-8", errors="replace")
+            source = _drop_unused_methods(source, ast.parse(source), set(member_names))
             tree   = ast.parse(source)
         except SyntaxError:
             continue
@@ -288,12 +336,14 @@ def gather_dependency_context(cluster: dict, repo_root: str) -> str:
         member_set   = set(member_names)
         member_nodes = [
             n for n in tree.body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in member_set
+            if isinstance(n, FUNCTION_DEFS) and n.name in member_set
+            or isinstance(n, ast.ClassDef) and any(m.startswith(f"{n.name}.") for m in member_set)
         ]
         if not member_nodes:
             continue
 
-        import_srcs, def_srcs = _module_closure(member_nodes, tree, source, member_set)
+        import_srcs, def_srcs, class_srcs = _module_closure(member_nodes, tree, source, member_set)
+        all_classes += class_srcs
         for src in import_srcs:
             key = src.strip()
             if key and key not in seen:
@@ -303,23 +353,35 @@ def gather_dependency_context(cluster: dict, repo_root: str) -> str:
             if key and key not in seen:
                 seen.add(key); all_defs.append(src)
 
-    parts = []
-    if all_imports:
-        parts.append("\n".join(all_imports))
-    parts.extend(all_defs)
+    cut_marker = "\n# … (supporting context truncated)"
+    parts = ["\n".join(all_imports)] if all_imports else []
+    # Methods cannot run without their class, so set aside room for those first.
+    # Other definitions share what is left, and all stay in their original order.
+    room = MAX_CONTEXT_CHARS - sum(len(src) + 2 for src in parts + all_classes)
+    for src in all_defs:
+        if src in all_classes:
+            parts.append(src)
+        elif room > 0:
+            parts.append(src if len(src) <= room else src[:room] + cut_marker)
+            room -= len(src) + 2
     context = "\n\n".join(parts).strip()
 
-    if len(context) > MAX_CONTEXT_CHARS:
-        context = context[:MAX_CONTEXT_CHARS] + "\n# … (supporting context truncated)"
+    if len(context) > MAX_CONTEXT_CHARS + len(cut_marker):
+        context = context[:MAX_CONTEXT_CHARS] + cut_marker
     return context
 
 
 #Build the prompt
 def build_prompt(cluster_name: str, service_name: str, sources: dict[str, str],
                  context: str = "") -> str:
+    # __init__ and the like need no endpoint, and the context has them with their class.
+    exposed = {
+        name: code for name, code in sources.items()
+        if not re.fullmatch(r"__\w+__", name.rsplit(".", 1)[-1])
+    } or sources
     functions_block = "\n\n".join(
         f"# --- {name} ---\n{code}"
-        for name, code in sources.items()
+        for name, code in exposed.items()
     )
 
     rules = textwrap.dedent(f"""
@@ -331,8 +393,9 @@ def build_prompt(cluster_name: str, service_name: str, sources: dict[str, str],
 
         You MUST follow these rules:
         1. Create a complete main.py with a FastAPI app and one POST endpoint per function.
+           For a class method, build the object from the request, then call the method on it.
         2. Create Pydantic request/response models for every endpoint payload.
-        3. Create logic.py containing the original functions with core logic EXACTLY as-is.
+        3. Create logic.py containing the original functions and classes with core logic EXACTLY as-is.
         4. Reproduce the SUPPORTING DEFINITIONS (imports, data models, DB sessions,
            helpers) faithfully in logic.py — do NOT replace them with mocks, stubs,
            or placeholder implementations.
