@@ -11,7 +11,7 @@ M.A.C.E. is an AI-assisted migration tool that analyzes a legacy Python monolith
 - **Static call-graph analysis** — Parses Python source with the `ast` module to map functions, modules, and call relationships. No execution required.
 - **Automatic service boundaries** — Louvain community detection groups tightly-coupled functions into candidate microservices.
 - **Database-free by default** — Clustering runs in-process via NetworkX, so no Neo4j instance is needed. Neo4j + Graph Data Science remains available for larger graphs.
-- **AI service generation** — Claude generates a FastAPI scaffold per cluster: routes, logic, `requirements.txt`, and `Dockerfile`.
+- **AI service generation** — An LLM generates a FastAPI scaffold per cluster: routes, logic, `requirements.txt`, and `Dockerfile`. LangChain validates each reply against a schema, so incomplete services are reported instead of saved.
 - **Shadow testing** — Compares generated service behaviour against the original monolith to catch regressions.
 - **Codebase chat** — Ask questions about the analyzed code; answers are grounded in the actual cluster data.
 - **Optional integrations** — Supabase, Clerk, Stripe, and Redis each activate only when their keys are present.
@@ -25,7 +25,7 @@ M.A.C.E. is an AI-assisted migration tool that analyzes a legacy Python monolith
 | **Frontend** | React 19, Vite 8, Tailwind CSS 4 (JSX) |
 | **Analysis** | Python `ast`, NetworkX (Louvain) |
 | **Graph DB** *(optional)* | Neo4j 5.18 + Graph Data Science plugin |
-| **AI** | Anthropic Claude API (`claude-sonnet-4-5`) |
+| **AI** | LangChain chat models: Anthropic Claude, Groq, or a local Ollama model |
 | **Auth** *(optional)* | Clerk |
 | **Database** *(optional)* | Supabase (Postgres, Storage, RLS) |
 | **Billing** *(optional)* | Stripe |
@@ -43,7 +43,7 @@ Every "optional" row is genuinely optional — `backend/config.py` derives featu
 
 - **Python 3.12+**
 - **Node.js 22+** (see `frontend/.nvmrc` — pinned to 22.22.1)
-- **Anthropic API key** — required for service generation and chat
+- **An LLM provider** — a Groq or Anthropic API key, or a local Ollama model, for service generation and chat
 - **Docker** — only if you want the Neo4j clustering backend
 
 ### Installation
@@ -75,7 +75,7 @@ cd frontend && npm install && cd ..
 cp .env.example .env
 ```
 
-At minimum, set `ANTHROPIC_API_KEY`. Everything else has a working default — `CLUSTERING_BACKEND` defaults to `networkx`, which needs no database.
+At minimum, choose an `LLM_PROVIDER` and set its key: `GROQ_API_KEY` for `groq` (the `.env.example` choice) or `ANTHROPIC_API_KEY` for `anthropic`. `ollama` needs no key. Everything else has a working default — `CLUSTERING_BACKEND` defaults to `networkx`, which needs no database.
 
 ### Development
 
@@ -113,7 +113,8 @@ legacy_refactoring_agent/
 │   ├── graph_clustering.py     # Louvain via NetworkX (default, no database)
 │   ├── graph_loader.py         # Louvain via Neo4j + GDS (optional backend)
 │   ├── pipeline_runner.py      # Orchestrates steps 1-5, dispatches backends
-│   ├── generate_services.py    # Claude prompts -> microservice source
+│   ├── llm_provider.py         # LangChain models for Claude, Groq, and Ollama
+│   ├── generate_services.py    # Prompts and output schema -> microservice source
 │   ├── shadow_tester.py        # Parity checks vs. the original monolith
 │   ├── validators.py           # Schema validation for clusters.json
 │   ├── worker.py, jobs.py      # arq background jobs (needs Redis)
@@ -160,7 +161,7 @@ Python monolith
 3. Cluster ───────► Louvain communities ────────► clusters.json
       │
       ▼
-4. Generate ──────► Claude ─────────────────────► services/<cluster>/
+4. Generate ──────► LLM via LangChain ──────────► services/<cluster>/
       │
       ▼
 5. Verify ────────► shadow tests vs. the monolith
@@ -237,7 +238,10 @@ curl -X POST https://legacy-refactoring-agent-1tfy.onrender.com/api/cluster
 
 | Variable | Required | Description |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | **Yes** | Claude API key for generation and chat |
+| `LLM_PROVIDER` | No | `anthropic` (default), `groq`, or `ollama` |
+| `ANTHROPIC_API_KEY` | For `anthropic` | Claude API key for generation and chat |
+| `GROQ_API_KEY` | For `groq` | Groq API key; `GROQ_MODEL` and `GROQ_MAX_TOKENS` are optional |
+| `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | No | Local Ollama server and model for `ollama` |
 | `CLUSTERING_BACKEND` | No | `networkx` (default) or `neo4j` |
 | `ENVIRONMENT` | No | `production` drops localhost from CORS |
 | `FRONTEND_URL` | In production | The **only** allowed CORS origin when `ENVIRONMENT=production` |
@@ -263,7 +267,7 @@ The backend uses **pytest**:
 pytest backend/
 ```
 
-Current coverage focuses on the analysis layer — `test_ingester.py` (AST parsing, call extraction) and `test_validators.py` (cluster schema validation).
+The suites cover `test_ingester.py` (AST parsing, call extraction), `test_validators.py` (cluster schema validation), and `test_llm_provider.py` (LLM calls and service generation, against a fake local server, so no API keys are needed).
 
 Lint the frontend:
 
